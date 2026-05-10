@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+import sys
+sys.path.insert(0, '/usr/lib/python3.14/site-packages')
+
+import gi
+gi.require_version('Gtk', '4.0')
+gi.require_version('Adw', '1')
+from gi.repository import Gtk, Adw, GLib, Gdk
+import subprocess
+import threading
+from pathlib import Path
+
+WALLPAPERS_DIR = Path.home() / "Videos/wallpapers"
+CACHE_DIR      = Path.home() / ".cache/wallpaper-picker"
+CONFIG_FILE    = Path.home() / ".config/wallpaper-picker/current"
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+
+def get_current() -> str:
+    try:
+        return CONFIG_FILE.read_text().strip()
+    except FileNotFoundError:
+        return ""
+
+def save_current(path: str):
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(path)
+
+def get_thumbnail(video_path: Path) -> Path | None:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    thumb = CACHE_DIR / (video_path.stem + ".jpg")
+    if not thumb.exists():
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(video_path),
+             "-ss", "00:00:03", "-vframes", "1",
+             "-vf", "scale=400:-1", str(thumb)],
+            capture_output=True,
+        )
+    return thumb if thumb.exists() else None
+
+def apply_wallpaper(video_path: Path):
+    save_current(str(video_path))
+    thumb = get_thumbnail(video_path)
+    if thumb:
+        subprocess.Popen(["caelestia", "wallpaper", "-f", str(thumb)])
+    subprocess.run(["pkill", "-x", "mpvpaper"])
+    subprocess.Popen([
+        "mpvpaper", "-o", "--loop-playlist --no-audio --panscan=1.0",
+        "*", str(video_path),
+    ])
+
+# ── CSS ───────────────────────────────────────────────────────────────────────
+
+CSS = """
+.wp-card {
+    border-radius: 14px;
+    padding: 0;
+    background: @card_bg_color;
+    border: 2px solid transparent;
+    transition: border-color 150ms ease;
+}
+.wp-card:hover {
+    background: mix(@card_bg_color, @accent_bg_color, 0.08);
+}
+.wp-card-active {
+    border: 2px solid @accent_bg_color;
+}
+.wp-label {
+    font-size: 0.82em;
+    font-weight: 500;
+    color: @window_fg_color;
+}
+.wp-check {
+    background: @accent_bg_color;
+    color: @accent_fg_color;
+    border-radius: 50%;
+    padding: 3px;
+}
+"""
+
+# ── UI ────────────────────────────────────────────────────────────────────────
+
+class WallpaperPicker(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="dev.emma.wallpaper-picker")
+        self.connect("activate", self._on_activate)
+
+    def _on_activate(self, app):
+        self._current = get_current()
+        self._cards: dict[str, tuple[Gtk.Button, Gtk.Image]] = {}
+
+        win = Adw.ApplicationWindow(application=app)
+        win.set_title("Wallpapers")
+        win.set_default_size(980, 660)
+
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(Adw.HeaderBar())
+
+        scroll = Gtk.ScrolledWindow(vexpand=True)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+
+        flow = Gtk.FlowBox()
+        flow.set_valign(Gtk.Align.START)
+        flow.set_max_children_per_line(4)
+        flow.set_min_children_per_line(2)
+        flow.set_column_spacing(16)
+        flow.set_row_spacing(16)
+        flow.set_margin_top(20)
+        flow.set_margin_bottom(20)
+        flow.set_margin_start(20)
+        flow.set_margin_end(20)
+        flow.set_selection_mode(Gtk.SelectionMode.NONE)
+
+        scroll.set_child(flow)
+        toolbar.set_content(scroll)
+        win.set_content(toolbar)
+
+        for video in sorted(WALLPAPERS_DIR.glob("*.mp4")):
+            card = self._make_card(video)
+            flow.append(card)
+
+        win.present()
+
+    def _make_card(self, video_path: Path) -> Gtk.Button:
+        is_active = str(video_path) == self._current
+
+        btn = Gtk.Button()
+        btn.add_css_class("wp-card")
+        if is_active:
+            btn.add_css_class("wp-card-active")
+        btn.set_overflow(Gtk.Overflow.HIDDEN)
+
+        overlay = Gtk.Overlay()
+        btn.set_child(overlay)
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        overlay.set_child(vbox)
+
+        picture = Gtk.Picture()
+        picture.set_size_request(220, 124)
+        picture.set_content_fit(Gtk.ContentFit.COVER)
+        vbox.append(picture)
+
+        name = video_path.stem.replace("-", " ").replace("_", " ")
+        lbl = Gtk.Label(label=name)
+        lbl.add_css_class("wp-label")
+        lbl.set_ellipsize(3)
+        lbl.set_halign(Gtk.Align.CENTER)
+        lbl.set_margin_top(9)
+        lbl.set_margin_bottom(11)
+        lbl.set_margin_start(10)
+        lbl.set_margin_end(10)
+        vbox.append(lbl)
+
+        check = Gtk.Image.new_from_icon_name("emblem-ok-symbolic")
+        check.add_css_class("wp-check")
+        check.set_pixel_size(18)
+        check.set_halign(Gtk.Align.END)
+        check.set_valign(Gtk.Align.START)
+        check.set_margin_top(8)
+        check.set_margin_end(8)
+        check.set_visible(is_active)
+        overlay.add_overlay(check)
+
+        self._cards[str(video_path)] = (btn, check)
+        btn.connect("clicked", self._on_select, video_path)
+
+        threading.Thread(target=self._load_thumb, args=(video_path, picture), daemon=True).start()
+        return btn
+
+    def _load_thumb(self, video_path: Path, picture: Gtk.Picture):
+        thumb = get_thumbnail(video_path)
+        if thumb:
+            GLib.idle_add(picture.set_filename, str(thumb))
+
+    def _on_select(self, _btn, video_path: Path):
+        for path, (b, c) in self._cards.items():
+            b.remove_css_class("wp-card-active")
+            c.set_visible(False)
+        btn, check = self._cards[str(video_path)]
+        btn.add_css_class("wp-card-active")
+        check.set_visible(True)
+        self._current = str(video_path)
+        threading.Thread(target=apply_wallpaper, args=(video_path,), daemon=True).start()
+
+
+if __name__ == "__main__":
+    WallpaperPicker().run()
